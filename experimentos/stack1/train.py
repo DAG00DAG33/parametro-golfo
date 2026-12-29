@@ -230,7 +230,8 @@ def main() -> None:
     for step_idx in range(start_step, stop_step):
         r0, r1 = steps_plan[step_idx]
         tokens_seen_after = r1 * CTX
-        frac = (step_idx + 1) / total_steps
+        # Token-based fraction ensures WSD cooldown starts at exact 70% of tokens regardless of batch ramp
+        frac = tokens_seen_after / schedule_actual_tokens
         lr_scale = wsd_lr_scale(frac)
 
         batch_np = rows[r0:r1].astype(np.int64)
