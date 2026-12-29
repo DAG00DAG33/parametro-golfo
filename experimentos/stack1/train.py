@@ -33,14 +33,18 @@ from optim import Stack1Optimizer
 
 DATASET = "rubenfb23/parametro-golfo-train"
 REVISION = "afaac338583a34e7437504a26f2bfb12f7424285"
-STAGES = {"minigolfo": {"tokens": 500_000_000, "ficheros": 1}, "golfo": {"tokens": 2_000_000_000, "ficheros": 4}}
+STAGES = {
+    "minigolfo": {"tokens": 500_000_000, "flops": 3.0e17, "ficheros": 1},
+    "golfo": {"tokens": 2_000_000_000, "flops": 1.2e18, "ficheros": 4},
+}
 CTX = 1000
 CHECKPOINTS = (0.10, 0.25, 0.50, 0.75, 1.00)
 
 
-def load_rows(stage: str) -> np.ndarray:
+def load_rows(needed_tokens: int) -> np.ndarray:
+    n_files = max(1, min(4, math.ceil(needed_tokens / 500_000_000)))
     parts = []
-    for i in range(STAGES[stage]["ficheros"]):
+    for i in range(n_files):
         path = hf_hub_download(DATASET, f"data/train-{i:05d}-of-00004.parquet", repo_type="dataset", revision=REVISION)
         col = pq.read_table(path, columns=["tokens"]).column("tokens").combine_chunks()
         parts.append(col.flatten().to_numpy().reshape(-1, CTX + 1))
@@ -98,9 +102,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--batch-final", type=int, default=64, help="Final batch size after 25%% ramp (set equal to --batch to disable ramp)")
     ap.add_argument("--pasos", type=int, help="Optional fixed step count (overrides --tokens)")
     ap.add_argument("--tokens", type=int, help="Optional total schedule tokens (e.g. 50000000 for a full mini-schedule with cooldown)")
+    ap.add_argument("--auto-tokens", action="store_true", help="Auto-compute tokens from stage FLOPs budget (6*N*D <= 99.4% stage FLOPs)")
     ap.add_argument("--hasta-tokens", type=int, help="Stop early at this token count while keeping the FULL stage LR schedule & saving resume.pt (resumable to 500M!)")
     ap.add_argument("--bigram-hash", action="store_true", help="Enable 65536x64 Bigram Hash lexical table (auto-trims MLP to keep iso-FLOPs)")
-    ap.add_argument("--mlp", type=int, help="Override MLP width (default: 2880 without bigram-hash, 2656 with bigram-hash)")
+    ap.add_argument("--d-model", type=int, default=768, help="Hidden size (default 768)")
+    ap.add_argument("--layers", type=int, default=12, help="Number of transformer layers (default 12)")
+    ap.add_argument("--heads", type=int, default=12, help="Number of attention heads (default 12)")
+    ap.add_argument("--mlp", type=int, help="Override MLP width (default: 2880 without bigram-hash, 2656 with bigram-hash at d=768)")
     ap.add_argument("--muon-lr", type=float, default=0.015)
     ap.add_argument("--emb-lr", type=float, default=0.006)
     ap.add_argument("--ema-decay", type=float, default=0.995, help="EMA weight decay (0 to disable)")
@@ -120,9 +128,9 @@ def main() -> None:
     mlp_width = args.mlp or (2656 if args.bigram_hash else 2880)
     cfg = Stack1Config(
         vocab_size=16384,
-        hidden_size=768,
-        num_hidden_layers=12,
-        num_attention_heads=12,
+        hidden_size=args.d_model,
+        num_hidden_layers=args.layers,
+        num_attention_heads=args.heads,
         intermediate_size=mlp_width,
         max_position_embeddings=CTX,
         logit_softcap=30.0,
@@ -139,20 +147,28 @@ def main() -> None:
     model = Stack1ForCausalLM(cfg).to(device)
     params = count_params(model)
     stage_tokens = STAGES[args.etapa]["tokens"]
-    schedule_tokens = args.tokens if args.tokens is not None else stage_tokens
+    stage_flops = STAGES[args.etapa]["flops"]
+    if args.tokens is not None:
+        schedule_tokens = args.tokens
+    elif args.auto_tokens:
+        # Largest multiple-of-1M tokens staying safely <= 99.4% of stage FLOPs budget
+        schedule_tokens = (int((stage_flops * 0.994) // (6 * params)) // 1_000_000) * 1_000_000
+    else:
+        schedule_tokens = stage_tokens
     if args.pasos is not None:
         schedule_tokens = args.pasos * args.batch * CTX
     stop_tokens = min(schedule_tokens, args.hasta_tokens) if args.hasta_tokens is not None else schedule_tokens
-    parcial = stop_tokens < stage_tokens
-
     flops_6nd = 6 * params * stop_tokens
+    parcial = (stop_tokens < schedule_tokens) or (flops_6nd < 0.85 * stage_flops)
+
     print(
-        f"[stack1] variante={args.variante} bigram_hash={args.bigram_hash} mlp={mlp_width} "
-        f"params={params:,} schedule_tokens={schedule_tokens:,} stop_tokens={stop_tokens:,} flops_6nd={flops_6nd:.4e}",
+        f"[stack1] variante={args.variante} d={args.d_model} L={args.layers} H={args.heads} "
+        f"bigram_hash={args.bigram_hash} mlp={mlp_width} params={params:,} "
+        f"schedule_tokens={schedule_tokens:,} stop_tokens={stop_tokens:,} flops_6nd={flops_6nd:.4e}",
         flush=True,
     )
 
-    rows = load_rows(args.etapa)
+    rows = load_rows(schedule_tokens)
     max_rows = min(len(rows), schedule_tokens // CTX)
     schedule_tokens = max_rows * CTX
 
@@ -323,6 +339,9 @@ def main() -> None:
         "horas_gpu": round(seconds / 3600, 3),
         "tokens_por_s": round(actual_tokens / max(1e-6, seconds)),
         "vram_max_gb": vram_gb,
+        "hidden_size": args.d_model,
+        "num_hidden_layers": args.layers,
+        "num_attention_heads": args.heads,
         "bigram_hash": args.bigram_hash,
         "mlp_width": mlp_width,
         "batch_schedule": f"{args.batch}->{args.batch_final}",
