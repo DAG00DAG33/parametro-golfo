@@ -97,7 +97,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--batch", type=int, default=32, help="Initial batch size in 1000-token blocks (default 32)")
     ap.add_argument("--batch-final", type=int, default=64, help="Final batch size after 25%% ramp (set equal to --batch to disable ramp)")
     ap.add_argument("--pasos", type=int, help="Optional fixed step count (overrides --tokens)")
-    ap.add_argument("--tokens", type=int, help="Optional total tokens cap for pilot runs (e.g. 50000000)")
+    ap.add_argument("--tokens", type=int, help="Optional total schedule tokens (e.g. 50000000 for a full mini-schedule with cooldown)")
+    ap.add_argument("--hasta-tokens", type=int, help="Stop early at this token count while keeping the FULL stage LR schedule & saving resume.pt (resumable to 500M!)")
     ap.add_argument("--bigram-hash", action="store_true", help="Enable 65536x64 Bigram Hash lexical table (auto-trims MLP to keep iso-FLOPs)")
     ap.add_argument("--mlp", type=int, help="Override MLP width (default: 2880 without bigram-hash, 2656 with bigram-hash)")
     ap.add_argument("--muon-lr", type=float, default=0.015)
@@ -138,24 +139,24 @@ def main() -> None:
     model = Stack1ForCausalLM(cfg).to(device)
     params = count_params(model)
     stage_tokens = STAGES[args.etapa]["tokens"]
-    target_tokens = args.tokens if args.tokens is not None else stage_tokens
+    schedule_tokens = args.tokens if args.tokens is not None else stage_tokens
     if args.pasos is not None:
-        # Compute tokens covered by fixed steps (no ramp when --pasos is explicit)
-        target_tokens = args.pasos * args.batch * CTX
-    parcial = target_tokens < stage_tokens
+        schedule_tokens = args.pasos * args.batch * CTX
+    stop_tokens = min(schedule_tokens, args.hasta_tokens) if args.hasta_tokens is not None else schedule_tokens
+    parcial = stop_tokens < stage_tokens
 
-    flops_6nd = 6 * params * target_tokens
+    flops_6nd = 6 * params * stop_tokens
     print(
         f"[stack1] variante={args.variante} bigram_hash={args.bigram_hash} mlp={mlp_width} "
-        f"params={params:,} target_tokens={target_tokens:,} flops_6nd={flops_6nd:.4e}",
+        f"params={params:,} schedule_tokens={schedule_tokens:,} stop_tokens={stop_tokens:,} flops_6nd={flops_6nd:.4e}",
         flush=True,
     )
 
     rows = load_rows(args.etapa)
-    max_rows = min(len(rows), target_tokens // CTX)
-    target_tokens = max_rows * CTX
+    max_rows = min(len(rows), schedule_tokens // CTX)
+    schedule_tokens = max_rows * CTX
 
-    # Build step schedule (list of (row_start, row_end)) preserving exact sequential order!
+    # Build FULL schedule step plan (so --hasta-tokens uses the exact same LR & batch ramp as a full run!)
     steps_plan: list[tuple[int, int]] = []
     pos = 0
     ramp_row = max_rows if args.pasos is not None else int(max_rows * 0.25)
@@ -169,8 +170,14 @@ def main() -> None:
         pos += bsz
 
     total_steps = len(steps_plan)
-    actual_tokens = steps_plan[-1][1] * CTX
-    print(f"[stack1] steps={total_steps} actual_tokens={actual_tokens:,} batch={args.batch}->{args.batch_final}", flush=True)
+    schedule_actual_tokens = steps_plan[-1][1] * CTX
+    stop_step = next((i + 1 for i, (_, r1) in enumerate(steps_plan) if r1 * CTX >= stop_tokens), total_steps)
+    actual_tokens = steps_plan[stop_step - 1][1] * CTX
+    print(
+        f"[stack1] total_schedule_steps={total_steps} running_until_step={stop_step} "
+        f"actual_tokens={actual_tokens:,} batch={args.batch}->{args.batch_final}",
+        flush=True,
+    )
 
     forward_model = model if (args.no_compile or not torch.cuda.is_available()) else torch.compile(model)
     opt = Stack1Optimizer(
@@ -195,9 +202,24 @@ def main() -> None:
         clean_up_tokenization_spaces=False,
     )
 
-    # Map checkpoint cuts based on token fraction
-    next_ck_idx = 0
-    ck_targets = [(round(f * 100), int(round(actual_tokens * f))) for f in CHECKPOINTS]
+    # Optional resume from resume.pt (enables continuing a --hasta-tokens pilot straight to 500M!)
+    resume_path = out / "resume.pt"
+    start_step, elapsed_prev = 0, 0.0
+    if resume_path.is_file():
+        st = torch.load(resume_path, map_location="cpu", weights_only=False)
+        model.load_state_dict(st["model"])
+        opt.load_state_dict(st["opt"])
+        if ema_state is not None and st.get("ema") is not None:
+            for k, v in st["ema"].items():
+                ema_state[k].copy_(v.to(device))
+        start_step = int(st["step"])
+        elapsed_prev = float(st.get("elapsed", 0.0))
+        print(f"[resume] Resumed from step {start_step}/{total_steps} ({elapsed_prev:.1f}s prior)", flush=True)
+
+    # Map checkpoint cuts based on FULL schedule tokens (so --hasta-tokens 50M saves ck_010!)
+    ck_targets = [(round(f * 100), int(round(schedule_actual_tokens * f))) for f in CHECKPOINTS]
+    already_seen = steps_plan[start_step - 1][1] * CTX if start_step > 0 else 0
+    next_ck_idx = sum(1 for _, tok_t in ck_targets if already_seen >= tok_t)
 
     log_f = open(out / "log.jsonl", "a", encoding="utf-8")
     t0 = mark = time.time()
@@ -205,7 +227,8 @@ def main() -> None:
     tok_window = 0
     steps_window = 0
 
-    for step_idx, (r0, r1) in enumerate(steps_plan):
+    for step_idx in range(start_step, stop_step):
+        r0, r1 = steps_plan[step_idx]
         tokens_seen_after = r1 * CTX
         frac = (step_idx + 1) / total_steps
         lr_scale = wsd_lr_scale(frac)
@@ -244,7 +267,7 @@ def main() -> None:
         tok_window += n_rows * CTX
         steps_window += 1
 
-        if done % 25 == 0 or done == total_steps:
+        if done % 25 == 0 or done == stop_step:
             mean_loss = loss_acc / steps_window
             if not math.isfinite(mean_loss):
                 raise RuntimeError(f"Non-finite loss at step {done}")
@@ -260,18 +283,29 @@ def main() -> None:
             print(line, flush=True)
             loss_acc, tok_window, steps_window, mark = 0.0, 0, 0, time.time()
 
-        # Save checkpoints when crossing 10/25/50/75/100% token marks
+        # Save checkpoints when crossing 10/25/50/75/100% of schedule_actual_tokens
         while next_ck_idx < len(ck_targets) and (tokens_seen_after >= ck_targets[next_ck_idx][1] or done == total_steps):
             pct, _ = ck_targets[next_ck_idx]
             ck_name = f"ck_{pct:03d}"
-            # For partial/pilot runs, only materialize ck_100 to keep disk/save overhead minimal
-            if (not parcial) or (pct == 100):
-                save_checkpoint(model, ema_state, out / ck_name, tok)
-                print(f"[checkpoint] saved {ck_name} @ {tokens_seen_after:,} tokens", flush=True)
+            # Always save matched schedule checkpoint (e.g. ck_010 at 50M for --hasta-tokens, or ck_100 for --tokens)
+            save_checkpoint(model, ema_state, out / ck_name, tok)
+            tmp_res = out / "resume.tmp.pt"
+            torch.save(
+                {
+                    "step": done,
+                    "elapsed": elapsed_prev + (time.time() - t0),
+                    "model": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                    "ema": {k: v.detach().cpu() for k, v in ema_state.items()} if ema_state is not None else None,
+                    "opt": opt.state_dict(),
+                },
+                tmp_res,
+            )
+            tmp_res.replace(resume_path)
+            print(f"[checkpoint] saved {ck_name} + resume.pt @ {tokens_seen_after:,} tokens", flush=True)
             next_ck_idx += 1
 
     log_f.close()
-    seconds = time.time() - t0
+    seconds = elapsed_prev + (time.time() - t0)
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
     vram_gb = round(torch.cuda.max_memory_allocated() / 2**30, 2) if torch.cuda.is_available() else 0.0
     summary = {
