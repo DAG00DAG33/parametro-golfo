@@ -96,21 +96,48 @@ def _normuon_dual_core(
     p.sub_(upd.to(p.dtype))
 
 
+def _nm_2d_f(p, g, m, v, hp):
+    _normuon_core(p, g, m, v, hp, False)
+
+
+def _nm_2d_t(p, g, m, v, hp):
+    _normuon_core(p, g, m, v, hp, True)
+
+
+def _nm_3d_f(p, g, m, v, hp):
+    _normuon_core(p, g, m, v, hp, False)
+
+
+def _nm_3d_t(p, g, m, v, hp):
+    _normuon_core(p, g, m, v, hp, True)
+
+
+def _nmd_3d_f(p, g, m, ms, v, hp):
+    _normuon_dual_core(p, g, m, ms, v, hp, False)
+
+
+def _nmd_3d_t(p, g, m, ms, v, hp):
+    _normuon_dual_core(p, g, m, ms, v, hp, True)
+
+
+_RAW_FNS = {
+    (False, False, 2): _nm_2d_f,
+    (False, True, 2): _nm_2d_t,
+    (False, False, 3): _nm_3d_f,
+    (False, True, 3): _nm_3d_t,
+    (True, False, 3): _nmd_3d_f,
+    (True, True, 3): _nmd_3d_t,
+}
 _COMPILED_FNS: dict[tuple[bool, bool, int], object] = {}
 
 
 def _get_fn(is_cuda: bool, dual: bool, transpose: bool, ndim: int):
-    if not is_cuda:
-        return (lambda p, g, m, ms, v, hp: _normuon_dual_core(p, g, m, ms, v, hp, transpose)) if dual else (lambda p, g, m, v, hp: _normuon_core(p, g, m, v, hp, transpose))
     key = (dual, transpose, ndim)
+    raw = _RAW_FNS[key]
+    if not is_cuda:
+        return raw
     if key not in _COMPILED_FNS:
-        if dual:
-            def _f(p, g, m, ms, v, hp, _t=transpose):
-                _normuon_dual_core(p, g, m, ms, v, hp, _t)
-        else:
-            def _f(p, g, m, v, hp, _t=transpose):
-                _normuon_core(p, g, m, v, hp, _t)
-        _COMPILED_FNS[key] = torch.compile(_f, dynamic=True)
+        _COMPILED_FNS[key] = torch.compile(raw, dynamic=True)
     return _COMPILED_FNS[key]
 
 
