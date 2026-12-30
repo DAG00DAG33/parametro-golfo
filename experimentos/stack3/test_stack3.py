@@ -35,10 +35,13 @@ def main() -> None:
         m = Stack3ForCausalLM(Stack3Config(**kw))
         tot, act, mtp_p = count_total_and_active_params(m)
         eff = act + (0.75 * mtp_p if kw["use_mtp"] else 0.0)
-        tok = (int((3.0e17 * 0.98) // (6.0 * eff)) // 1_000_000) * 1_000_000
+        max_tok = int((3.0e17 * 0.98) // (6.0 * eff))
+        tok = min(1_000_000_000, (max_tok // 1_000_000) * 1_000_000)
         fl = 6.0 * eff * tok
-        print(f"[budget:{name}] total={tot:,} active={act:,} mtp_extra={mtp_p:,} D={tok/1e6:.0f}M flops={fl:.4e} ({fl/3e17*100:.2f}%)")
+        rep = max(0, tok // 1000 - 500_000)
+        print(f"[budget:{name}] total={tot:,} active={act:,} mtp_extra={mtp_p:,} D={tok/1e6:.0f}M ({tok/500e6:.2f} ep, rep={rep:,}) flops={fl:.4e} ({fl/3e17*100:.2f}%)")
         assert fl < 3.0e17
+        assert tok - 1000 * rep <= 500_000_000
         del m
 
     # 2. Exact leak, normalization, HF reload, & optimizer tests for all variants
@@ -121,20 +124,29 @@ def main() -> None:
     if torch.cuda.is_available():
         device = torch.device("cuda")
         print(f"[bench:cuda] Testing full-scale BF16 grouped_mm on {torch.cuda.get_device_name(0)} (grouped_mm={hasattr(F, 'grouped_mm')}, torch={torch.__version__})...", flush=True)
-        for vname, kw, dm, est_tok, mb in [
-            ("base+dualmom(mb32,b64)", dict(use_mhc=False, use_mtp=False), True, 1.724e9, 32),
-            ("mhc(mb32,b64)", dict(use_mhc=True, use_mtp=False), False, 1.672e9, 32),
-            ("mtp(mb32,b64)", dict(use_mhc=False, use_mtp=True), False, 1.417e9, 32),
+        for vname, kw, dm, est_tok, mb, per_blk in [
+            ("base+dualmom(mb32,b64)", dict(use_mhc=False, use_mtp=False), True, 1.000e9, 32, False),
+            ("mtp(mb16,b64)", dict(use_mhc=False, use_mtp=True), False, 0.851e9, 16, True),
+            ("mhc(mb16,b64)", dict(use_mhc=True, use_mtp=False), False, 0.979e9, 16, True),
         ]:
+            torch._dynamo.reset()
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats()
             m_gpu = Stack3ForCausalLM(Stack3Config(**kw)).to(device)
             opt_gpu = Stack3Optimizer(m_gpu, use_dualmom=dm)
-            fn = torch.compile(m_gpu.forward_train)
+            if per_blk:
+                for blk in m_gpu.blocks:
+                    blk.compile()
+                if m_gpu.mtp_head is not None:
+                    m_gpu.mtp_head.compile()
+                m_gpu._three_branch_log_probs = torch.compile(m_gpu._three_branch_log_probs)
+                fn = m_gpu.forward_train
+            else:
+                fn = torch.compile(m_gpu.forward_train)
             xb = torch.randint(2, 16000, (mb, 1000), device=device)
             yb = torch.randint(2, 16000, (mb, 1000), device=device)
             accum = 64 // mb
-            for step in range(6):
+            for step in range(5):
                 if step == 2:
                     torch.cuda.synchronize()
                     t0 = time.time()
@@ -149,7 +161,7 @@ def main() -> None:
                 opt_gpu.step(1.0, step)
             torch.cuda.synchronize()
             dt = time.time() - t0
-            tps = (4 * 64 * 1000) / dt
+            tps = (3 * 64 * 1000) / dt
             vram = torch.cuda.max_memory_allocated() / 2**30
             print(f"[bench:cuda:{vname}] {tps:,.0f} tok/s | VRAM={vram:.2f} GiB | est run time={est_tok/tps/60:.1f} min", flush=True)
             del m_gpu, opt_gpu, fn

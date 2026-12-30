@@ -33,21 +33,23 @@ from optim import Stack3Optimizer
 DATASET = "rubenfb23/parametro-golfo-train"
 REVISION = "afaac338583a34e7437504a26f2bfb12f7424285"
 STAGES = {
-    "minigolfo": {"flops": 3.0e17, "max_tokens": 2_000_000_000},
-    "golfo": {"flops": 1.2e18, "max_tokens": 2_000_000_000},
+    "minigolfo": {"flops": 3.0e17, "max_unique_rows": 500_000, "max_tokens": 1_000_000_000},
+    "golfo": {"flops": 1.2e18, "max_unique_rows": 2_000_000, "max_tokens": 4_000_000_000},
 }
 CTX = 1000
 CHECKPOINTS = (0.10, 0.25, 0.50, 0.75, 1.00)
 
 
-def load_rows(needed_tokens: int) -> np.ndarray:
-    n_files = max(1, min(4, math.ceil(needed_tokens / 500_000_000)))
+def load_rows(max_unique_rows: int) -> np.ndarray:
+    """Load strictly the first `max_unique_rows` rows in exact order (Minigolfo rule: <= 500,000 distinct rows!)."""
+    n_files = max(1, min(4, math.ceil(max_unique_rows / 500_000)))
     parts = []
     for i in range(n_files):
         path = hf_hub_download(DATASET, f"data/train-{i:05d}-of-00004.parquet", repo_type="dataset", revision=REVISION)
         col = pq.read_table(path, columns=["tokens"]).column("tokens").combine_chunks()
         parts.append(col.flatten().to_numpy().reshape(-1, CTX + 1))
-    return np.concatenate(parts) if len(parts) > 1 else parts[0]
+    arr = np.concatenate(parts) if len(parts) > 1 else parts[0]
+    return arr[:max_unique_rows]
 
 
 def build_lang_marker_tables(tok: PreTrainedTokenizerFast) -> np.ndarray:
@@ -156,17 +158,17 @@ def main() -> None:
 
     cfg = Stack3Config(
         vocab_size=16384,
-        hidden_size=384,
+        hidden_size=512,
         num_hidden_layers=12,
-        num_attention_heads=6,
-        num_key_value_heads=3,
-        num_experts=32,
+        num_attention_heads=8,
+        num_key_value_heads=4,
+        num_experts=16,
         num_experts_per_tok=2,
-        expert_intermediate_size=512,
-        shared_intermediate_size=768,
+        expert_intermediate_size=768,
+        shared_intermediate_size=960,
         max_position_embeddings=CTX,
         logit_softcap=30.0,
-        value_embed_dim=48,
+        value_embed_dim=64,
         value_embed_pairs=3,
         smear_gate_dim=16,
         bigram_p1=65521,
@@ -186,23 +188,28 @@ def main() -> None:
     total_params, active_params, mtp_flops_params = count_total_and_active_params(model)
     eff_train_params = active_params + (args.mtp_off_frac * mtp_flops_params if args.use_mtp else 0.0)
 
-    stage_flops = STAGES[args.etapa]["flops"]
+    stage_cfg = STAGES[args.etapa]
+    stage_flops = stage_cfg["flops"]
+    max_unique_rows = stage_cfg["max_unique_rows"]
     if args.tokens is not None:
         schedule_tokens = args.tokens
     elif args.pasos is not None:
         schedule_tokens = args.pasos * args.batch * CTX
     else:
-        # Auto-compute exact iso-FLOPs tokens staying safely <= 98.0% of 3e17 budget (and <= 2,000M corpus)
+        # Auto-compute exact iso-FLOPs tokens staying safely <= 98.0% of 3e17 budget (and <= 2.00 exact epochs)
         max_tok = int((stage_flops * 0.98) // (6.0 * eff_train_params))
-        schedule_tokens = min(STAGES[args.etapa]["max_tokens"], (max_tok // 1_000_000) * 1_000_000)
+        schedule_tokens = min(stage_cfg["max_tokens"], (max_tok // 1_000_000) * 1_000_000)
 
     flops_total = round(6.0 * eff_train_params * schedule_tokens)
     parcial = flops_total < 0.85 * stage_flops
+    total_rows_target = schedule_tokens // CTX
+    est_rep_rows = max(0, total_rows_target - max_unique_rows)
 
     print(
         f"[stack3] variante={args.variante} mhc={args.use_mhc} dualmom={args.use_dualmom} mtp={args.use_mtp} "
         f"total={total_params:,} active={active_params:,} eff_train={eff_train_params:,.0f} "
-        f"tokens={schedule_tokens:,} flops={flops_total:.4e} ({flops_total/stage_flops*100:.2f}%)",
+        f"tokens={schedule_tokens:,} ({total_rows_target/max_unique_rows:.2f} ep, rep={est_rep_rows:,}) "
+        f"flops={flops_total:.4e} ({flops_total/stage_flops*100:.2f}%)",
         flush=True,
     )
 
@@ -213,9 +220,10 @@ def main() -> None:
         clean_up_tokenization_spaces=False,
     )
 
-    rows = load_rows(schedule_tokens)
-    max_rows = min(len(rows), schedule_tokens // CTX)
-    rows = rows[:max_rows]
+    # Strict Minigolfo data rule: load ONLY first `max_unique_rows` rows in exact order, wrap without shuffling if D > 500M
+    rows = load_rows(max_unique_rows)
+    n_unique = len(rows)
+    max_rows = total_rows_target
     schedule_tokens = max_rows * CTX
 
     lang_ids: np.ndarray | None = None
@@ -301,11 +309,13 @@ def main() -> None:
         mtp_active = args.use_mtp and (frac < args.mtp_off_frac)
         mtp_lam = args.mtp_weight * max(0.0, 1.0 - max(0.0, (frac - 0.55) / max(1e-6, args.mtp_off_frac - 0.55))) if mtp_active else 0.0
 
-        batch_t = torch.from_numpy(rows[r0:r1].astype(np.int64))
+        # Deterministic in-order wrap-around over rows[:n_unique] (zero shuffling!)
+        row_idx = np.arange(r0, r1) % n_unique
+        batch_t = torch.from_numpy(rows[row_idx].astype(np.int64))
         n_rows = r1 - r0
         if lang_ids is not None:
             ramp = min(1.0, frac / 0.55)
-            bl = torch.from_numpy(lang_ids[r0:r1].astype(np.int64)).to(device)
+            bl = torch.from_numpy(lang_ids[row_idx].astype(np.int64)).to(device)
             bw = 1.0 + ramp * (lang_target_w[bl] - 1.0)
             bw = bw / bw.mean().clamp_min(1e-6)
         else:
@@ -417,6 +427,9 @@ def main() -> None:
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
     vram_gb = round(torch.cuda.max_memory_allocated() / 2**30, 2) if torch.cuda.is_available() else 0.0
     final_flops = round(6.0 * eff_train_params * actual_tokens)
+    actual_rows = steps_plan[-1][1]
+    filas_unicas = min(actual_rows, n_unique)
+    filas_repetidas = max(0, actual_rows - n_unique)
     summary = {
         "etapa": args.etapa,
         "variante": args.variante,
@@ -425,6 +438,8 @@ def main() -> None:
         "parametros": total_params,
         "parametros_activos": active_params,
         "tokens": actual_tokens,
+        "filas_unicas": filas_unicas,
+        "filas_repetidas": filas_repetidas,
         "flops_6nd": final_flops,
         "gpus": 1,
         "gpu": gpu_name,
