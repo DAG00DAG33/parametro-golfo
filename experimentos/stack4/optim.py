@@ -102,9 +102,9 @@ class Stack4Optimizer:
         sparse_lr: float = 0.008,
         sparse_wd: float = 0.02,
         head_lr: float = 0.0035,
-        scalar_lr: float = 0.008,
-        ademamix_alpha: float = 4.5,
-        ademamix_beta3: float = 0.998,
+        scalar_lr: float = 0.004,
+        ademamix_alpha: float = 3.5,
+        ademamix_beta3: float = 0.996,
         warmup_steps: int = 2500,
     ):
         self.muon_base_lr = muon_lr
@@ -154,17 +154,17 @@ class Stack4Optimizer:
         self.muon_params = muon_params
         self.muon_state: dict[int, dict[str, torch.Tensor]] = {}
 
-        # AdEMAMix strictly on DENSE non-Muon params; plain AdamW strictly on SPARSE hash/VE tables!
+        # AdEMAMix STRICTLY on dense token embeddings (never saturating mHC/gate/scalar params or sparse hash tables!)
         self.adam_groups = [
             {"name": "dense_emb", "params": dense_emb, "base_lr": emb_lr, "wd": 0.0, "use_ademamix": True},
-            {"name": "dense_head", "params": dense_head, "base_lr": head_lr, "wd": 0.01, "use_ademamix": True},
-            {"name": "dense_scalar", "params": dense_scalar, "base_lr": scalar_lr, "wd": 0.0, "use_ademamix": True},
+            {"name": "dense_head", "params": dense_head, "base_lr": head_lr, "wd": 0.01, "use_ademamix": False},
+            {"name": "dense_scalar", "params": dense_scalar, "base_lr": scalar_lr, "wd": 0.0, "use_ademamix": False},
             {"name": "sparse_tables", "params": sparse_tables, "base_lr": sparse_lr, "wd": sparse_wd, "use_ademamix": False},
         ]
         self.adam_state: dict[int, dict[str, torch.Tensor]] = {}
         self.beta1 = 0.9
         self.beta2 = 0.95
-        self.eps = 1e-8
+        self.eps = 1e-7
 
     def zero_grad(self) -> None:
         for p in self.muon_params:

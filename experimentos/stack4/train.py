@@ -261,6 +261,8 @@ def main() -> None:
     if not args.no_compile and torch.cuda.is_available():
         for blk in model.blocks:
             blk.compile()
+        if model.char_enc is not None:
+            model.char_enc.compile()
         model._three_branch_log_probs = torch.compile(model._three_branch_log_probs)
 
     opt = Stack4Optimizer(
@@ -368,8 +370,8 @@ def main() -> None:
                     blk.moe.expert_bias.clamp_(-2.5, 2.5)
                     if args.use_dynk and layer_k_acc is not None:
                         k_err = layer_k_acc[li] - float(cfg.num_experts_per_tok)
-                        # Tight proportional controller keeping empirical mean_k locked to 3.00!
-                        blk.moe.dynk_tau.add_(0.004 * k_err).clamp_(-0.5, 1.5)
+                        # Smoothly damped proportional controller keeping empirical mean_k locked to 3.00!
+                        blk.moe.dynk_tau.add_(0.001 * k_err).clamp_(-0.5, 1.5)
 
         if layer_k_acc is not None:
             step_mean_k = sum(layer_k_acc) / len(layer_k_acc)

@@ -252,9 +252,12 @@ class MHCSublayerWrapper(nn.Module):
     def read(self, x_streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         b, t, n, d = x_streams.shape
         x_flat = rms_norm(x_streams.reshape(b, t, n * d))
-        h_pre = F.softmax(self.alpha_pre.float() * self.proj_pre(x_flat).float() + self.b_pre.float(), dim=-1)
-        h_post = 2.0 * torch.sigmoid(self.alpha_post.float() * self.proj_post(x_flat).float() + self.b_post.float())
-        res_logits = (self.alpha_res.float() * self.proj_res(x_flat).float()).view(b, t, n, n) + self.b_res.float()
+        a_pre = self.alpha_pre.float().clamp(-5.0, 5.0)
+        a_post = self.alpha_post.float().clamp(-5.0, 5.0)
+        a_res = self.alpha_res.float().clamp(-5.0, 5.0)
+        h_pre = F.softmax((a_pre * self.proj_pre(x_flat).float() + self.b_pre.float()).clamp(-15.0, 15.0), dim=-1)
+        h_post = 2.0 * torch.sigmoid((a_post * self.proj_post(x_flat).float() + self.b_post.float()).clamp(-15.0, 15.0))
+        res_logits = ((a_res * self.proj_res(x_flat).float()).view(b, t, n, n) + self.b_res.float()).clamp(-15.0, 15.0)
         h_res = sinkhorn_knopp(res_logits, iters=self.sinkhorn_iters)
         h_in = (h_pre.to(x_streams.dtype).unsqueeze(-1) * x_streams).sum(dim=2)
         return h_in, h_post.to(x_streams.dtype), h_res.to(x_streams.dtype)
