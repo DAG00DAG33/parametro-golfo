@@ -132,10 +132,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--ema-decay", type=float, default=0.997)
     ap.add_argument("--aux-loss-coef", type=float, default=0.005)
     ap.add_argument("--bias-update-rate", type=float, default=0.003)
-    # 3 Moonshot 1-variable switches:
+    # Moonshot 1-variable switches:
     ap.add_argument("--use-dynk", action="store_true", help="Moonshot A: Strictly Causal Dynamic Top-K (0..6) MoE-48")
     ap.add_argument("--use-deltanet", action="store_true", help="Moonshot B: 2:1 Hybrid Chunkwise Gated DeltaNet + Full Attn")
     ap.add_argument("--use-charfactor", action="store_true", help="Moonshot C: Native UTF-8 CharCNN residual embed/lm_head")
+    ap.add_argument("--use-attnres", action="store_true", help="Moonshot D: Exact Full Attention Residuals (Kimi 2026) replacing mHC")
+    ap.add_argument("--use-mhc-attnres", action="store_true", help="Moonshot E: 4-stream Birkhoff mHC + zero-init Full Attention Residuals")
     ap.add_argument("--no-compile", action="store_true")
     return ap.parse_args(argv)
 
@@ -190,6 +192,8 @@ def main() -> None:
         use_charfactor=args.use_charfactor,
         char_max_bytes=16,
         char_embed_dim=64,
+        use_attnres=args.use_attnres,
+        use_mhc_attnres=args.use_mhc_attnres,
         bos_token_id=0,
         eos_token_id=1,
         tie_word_embeddings=True,
@@ -221,6 +225,7 @@ def main() -> None:
 
     print(
         f"[stack4] variante={args.variante} dynk={args.use_dynk} deltanet={args.use_deltanet} charfactor={args.use_charfactor} "
+        f"attnres={args.use_attnres} mhc_attnres={args.use_mhc_attnres} "
         f"total={total_params:,} active={active_params:,} "
         f"tokens={schedule_tokens:,} ({total_rows_target/max_unique_rows:.2f} ep, rep={est_rep_rows:,}) "
         f"flops={flops_est:.4e} ({flops_est/stage_flops*100:.2f}%)",
@@ -466,6 +471,8 @@ def main() -> None:
         "use_dynk": args.use_dynk,
         "use_deltanet": args.use_deltanet,
         "use_charfactor": args.use_charfactor,
+        "use_attnres": args.use_attnres,
+        "use_mhc_attnres": args.use_mhc_attnres,
         "batch": args.batch,
         "dataset": DATASET,
         "revision": REVISION,

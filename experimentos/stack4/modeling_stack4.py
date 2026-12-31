@@ -118,6 +118,8 @@ class Stack4Config(PretrainedConfig):
         use_charfactor: bool = False,
         char_max_bytes: int = 16,
         char_embed_dim: int = 64,
+        use_attnres: bool = False,
+        use_mhc_attnres: bool = False,
         bos_token_id: int = 0,
         eos_token_id: int = 1,
         tie_word_embeddings: bool = True,
@@ -165,6 +167,8 @@ class Stack4Config(PretrainedConfig):
         self.use_charfactor = use_charfactor
         self.char_max_bytes = char_max_bytes
         self.char_embed_dim = char_embed_dim
+        self.use_attnres = use_attnres
+        self.use_mhc_attnres = use_mhc_attnres
 
 
 def _xielu(z: torch.Tensor, raw_ap: torch.Tensor, raw_an: torch.Tensor) -> torch.Tensor:
@@ -265,6 +269,30 @@ class MHCSublayerWrapper(nn.Module):
     def write(self, x_streams: torch.Tensor, y: torch.Tensor, h_post: torch.Tensor, h_res: torch.Tensor) -> torch.Tensor:
         mixed = torch.matmul(h_res, x_streams)
         return mixed + h_post.unsqueeze(-1) * y.unsqueeze(2)
+
+
+class DepthAttnRead(nn.Module):
+    """Kimi/Moonshot Block Attention Residuals (2026) depth-wise softmax read over completed block summaries + partial block."""
+
+    def __init__(self, d: int, gated: bool = False):
+        super().__init__()
+        self.query = nn.Parameter(torch.zeros(d))
+        self.gate = nn.Parameter(torch.tensor(0.0)) if gated else None
+
+    def forward(self, comp_v: torch.Tensor, comp_k: torch.Tensor, partial: torch.Tensor | None) -> torch.Tensor:
+        # comp_v, comp_k: [M, B, T, d]; partial: [B, T, d] or None
+        if partial is not None:
+            V = torch.cat([comp_v, partial.unsqueeze(0)], dim=0)
+            K = torch.cat([comp_k, rms_norm(partial).unsqueeze(0)], dim=0)
+        else:
+            V = comp_v
+            K = comp_k
+        logits = torch.einsum("d,lbtd->lbt", self.query.float(), K.float()).clamp(-15.0, 15.0)
+        alpha = F.softmax(logits, dim=0).to(V.dtype)
+        out = torch.einsum("lbt,lbtd->btd", alpha, V)
+        if self.gate is not None:
+            out = torch.tanh(self.gate).to(out.dtype) * out
+        return out
 
 
 class ChunkwiseGatedDeltaNet(nn.Module):
@@ -588,9 +616,22 @@ class Stack4Block(nn.Module):
         self.is_deltanet = is_deltanet
         self.resid_dropout = cfg.resid_dropout
         self.canon_k = cfg.canon_kernel
+        self.use_mhc = not cfg.use_attnres
+        self.use_depth_attn = cfg.use_attnres or cfg.use_mhc_attnres
 
-        self.mhc_attn = MHCSublayerWrapper(d, cfg.mhc_streams, cfg.mhc_sinkhorn_iters)
-        self.mhc_moe = MHCSublayerWrapper(d, cfg.mhc_streams, cfg.mhc_sinkhorn_iters)
+        if self.use_mhc:
+            self.mhc_attn = MHCSublayerWrapper(d, cfg.mhc_streams, cfg.mhc_sinkhorn_iters)
+            self.mhc_moe = MHCSublayerWrapper(d, cfg.mhc_streams, cfg.mhc_sinkhorn_iters)
+        else:
+            self.mhc_attn = None
+            self.mhc_moe = None
+
+        if self.use_depth_attn:
+            self.attnres_attn = DepthAttnRead(d, gated=cfg.use_mhc_attnres)
+            self.attnres_moe = DepthAttnRead(d, gated=cfg.use_mhc_attnres)
+        else:
+            self.attnres_attn = None
+            self.attnres_moe = None
 
         self.engram = DeepSeekEngramLayer(d, cfg.engram_p1, cfg.engram_p2, cfg.engram_embed_dim, cfg.lex_dropout) if has_engram else None
 
@@ -681,7 +722,10 @@ class Stack4Block(nn.Module):
 
     def forward(
         self,
-        x_streams: torch.Tensor,
+        x_streams: torch.Tensor | None,
+        comp_v: torch.Tensor | None,
+        comp_k: torch.Tensor | None,
+        partial: torch.Tensor | None,
         doc_id: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
@@ -692,28 +736,65 @@ class Stack4Block(nn.Module):
         engram_h2: torch.Tensor | None,
         tok_w: torch.Tensor | None,
     ):
-        # Optional mid-depth DeepSeek Engram injection into residual streams
-        if self.engram is not None and engram_h1 is not None and engram_h2 is not None:
-            h_mean = x_streams.mean(dim=2)
-            eng = self.engram(h_mean, engram_h1, engram_h2)
-            x_streams = x_streams + eng.unsqueeze(2)
+        eng: torch.Tensor | None = None
+        if self.use_mhc:
+            assert x_streams is not None and self.mhc_attn is not None and self.mhc_moe is not None
+            if self.engram is not None and engram_h1 is not None and engram_h2 is not None:
+                eng = self.engram(x_streams.mean(dim=2), engram_h1, engram_h2)
+                x_streams = x_streams + eng.unsqueeze(2)
 
-        h_in, hp_a, hr_a = self.mhc_attn.read(x_streams)
-        if self.is_deltanet:
-            assert self.deltanet is not None
-            y_a = self.deltanet(h_in, doc_id)
+            h_in, hp_a, hr_a = self.mhc_attn.read(x_streams)
+            if self.attnres_attn is not None and comp_v is not None and comp_k is not None:
+                h_in = h_in + self.attnres_attn(comp_v, comp_k, partial)
+
+            if self.is_deltanet:
+                assert self.deltanet is not None
+                y_a = self.deltanet(h_in, doc_id)
+            else:
+                y_a, v0 = self._full_attn(h_in, doc_id, cos, sin, attn_mask, v_emb, v0)
+            if self.training and self.resid_dropout > 0.0:
+                y_a = F.dropout(y_a, p=self.resid_dropout, training=True)
+            x_streams = self.mhc_attn.write(x_streams, y_a, hp_a, hr_a)
+
+            if comp_v is not None:
+                v_a = (y_a + eng) if eng is not None else y_a
+                partial = v_a if partial is None else (partial + v_a)
+
+            h_in2, hp_m, hr_m = self.mhc_moe.read(x_streams)
+            if self.attnres_moe is not None and comp_v is not None and comp_k is not None:
+                h_in2 = h_in2 + self.attnres_moe(comp_v, comp_k, partial)
+            y_m, aux_loss, counts, mean_k = self.moe(rms_norm(h_in2), tok_w=tok_w)
+            if self.training and self.resid_dropout > 0.0:
+                y_m = F.dropout(y_m, p=self.resid_dropout, training=True)
+            x_streams = self.mhc_moe.write(x_streams, y_m, hp_m, hr_m)
+
+            if comp_v is not None and partial is not None:
+                partial = partial + y_m
+            return x_streams, partial, v0, aux_loss, counts, mean_k
         else:
-            y_a, v0 = self._full_attn(h_in, doc_id, cos, sin, attn_mask, v_emb, v0)
-        if self.training and self.resid_dropout > 0.0:
-            y_a = F.dropout(y_a, p=self.resid_dropout, training=True)
-        x_streams = self.mhc_attn.write(x_streams, y_a, hp_a, hr_a)
+            # Pure Kimi Block Attention Residuals (M=9 blocks, 2 layers/block) replacing 4-stream mHC!
+            assert comp_v is not None and comp_k is not None and self.attnres_attn is not None and self.attnres_moe is not None
+            h_in = self.attnres_attn(comp_v, comp_k, partial)
+            if self.engram is not None and engram_h1 is not None and engram_h2 is not None:
+                eng = self.engram(h_in, engram_h1, engram_h2)
+                h_in = h_in + eng
 
-        h_in2, hp_m, hr_m = self.mhc_moe.read(x_streams)
-        y_m, aux_loss, counts, mean_k = self.moe(rms_norm(h_in2), tok_w=tok_w)
-        if self.training and self.resid_dropout > 0.0:
-            y_m = F.dropout(y_m, p=self.resid_dropout, training=True)
-        x_streams = self.mhc_moe.write(x_streams, y_m, hp_m, hr_m)
-        return x_streams, v0, aux_loss, counts, mean_k
+            if self.is_deltanet:
+                assert self.deltanet is not None
+                y_a = self.deltanet(h_in, doc_id)
+            else:
+                y_a, v0 = self._full_attn(h_in, doc_id, cos, sin, attn_mask, v_emb, v0)
+            if self.training and self.resid_dropout > 0.0:
+                y_a = F.dropout(y_a, p=self.resid_dropout, training=True)
+            v_a = (y_a + eng) if eng is not None else y_a
+            partial = v_a if partial is None else (partial + v_a)
+
+            h_in2 = self.attnres_moe(comp_v, comp_k, partial)
+            y_m, aux_loss, counts, mean_k = self.moe(rms_norm(h_in2), tok_w=tok_w)
+            if self.training and self.resid_dropout > 0.0:
+                y_m = F.dropout(y_m, p=self.resid_dropout, training=True)
+            partial = partial + y_m
+            return x_streams, partial, v0, aux_loss, counts, mean_k
 
 
 class Stack4ForCausalLM(PreTrainedModel):
@@ -778,6 +859,7 @@ class Stack4ForCausalLM(PreTrainedModel):
             for i in range(n_layers)
         )
 
+        self.attnres_final = DepthAttnRead(d, gated=c.use_mhc_attnres) if (c.use_attnres or c.use_mhc_attnres) else None
         self.lm_head = nn.Linear(d, c.vocab_size, bias=False)
 
         # Clean 3-Branch Causal Output Head (Generation + Pointer Copy + 1..4-gram Suffix Continuation)
@@ -836,12 +918,14 @@ class Stack4ForCausalLM(PreTrainedModel):
                 nn.init.zeros_(blk.engram.proj.weight)
             nn.init.zeros_(blk.moe.shared_down.weight)
             nn.init.zeros_(blk.moe.routed_down)
-            nn.init.zeros_(blk.mhc_attn.proj_pre.weight)
-            nn.init.zeros_(blk.mhc_attn.proj_post.weight)
-            nn.init.zeros_(blk.mhc_attn.proj_res.weight)
-            nn.init.zeros_(blk.mhc_moe.proj_pre.weight)
-            nn.init.zeros_(blk.mhc_moe.proj_post.weight)
-            nn.init.zeros_(blk.mhc_moe.proj_res.weight)
+            if blk.mhc_attn is not None:
+                nn.init.zeros_(blk.mhc_attn.proj_pre.weight)
+                nn.init.zeros_(blk.mhc_attn.proj_post.weight)
+                nn.init.zeros_(blk.mhc_attn.proj_res.weight)
+            if blk.mhc_moe is not None:
+                nn.init.zeros_(blk.mhc_moe.proj_pre.weight)
+                nn.init.zeros_(blk.mhc_moe.proj_post.weight)
+                nn.init.zeros_(blk.mhc_moe.proj_res.weight)
         nn.init.zeros_(self.branch_gate.weight)
         with torch.no_grad():
             self.branch_gate.bias.copy_(torch.tensor([2.0, -0.3, -0.3]))
@@ -999,7 +1083,12 @@ class Stack4ForCausalLM(PreTrainedModel):
                 ve = F.dropout(ve, p=self.config.lex_dropout, training=True)
             ve_cache.append(ve)
 
-        x_streams = x.unsqueeze(2).expand(b, t, self.config.mhc_streams, self.config.hidden_size).contiguous()
+        use_mhc = not self.config.use_attnres
+        use_depth_attn = self.config.use_attnres or self.config.use_mhc_attnres
+        x_streams = x.unsqueeze(2).expand(b, t, self.config.mhc_streams, self.config.hidden_size).contiguous() if use_mhc else None
+        comp_v = x.unsqueeze(0) if use_depth_attn else None
+        comp_k = rms_norm(x).unsqueeze(0) if use_depth_attn else None
+        partial: torch.Tensor | None = None
         aux_total = torch.zeros((), device=device, dtype=torch.float32)
         layer_counts: list[torch.Tensor] = []
         layer_ks: list[torch.Tensor] = []
@@ -1007,17 +1096,30 @@ class Stack4ForCausalLM(PreTrainedModel):
 
         for i, blk in enumerate(self.blocks):
             v_emb = ve_cache[self.ve_layer_map[i]] if i in self.ve_layer_map else None
-            x_streams, v0, aux_l, cnt, mk = blk(
-                x_streams, doc_id, cos, sin, attn_bias, v_emb, v0,
+            x_streams, partial, v0, aux_l, cnt, mk = blk(
+                x_streams, comp_v, comp_k, partial, doc_id, cos, sin, attn_bias, v_emb, v0,
                 h1 if blk.engram is not None else None,
                 h2 if blk.engram is not None else None,
                 tok_w,
             )
+            # Close Block AttnRes summary every 2 transformer layers (M=9 blocks over 18 layers!)
+            if use_depth_attn and comp_v is not None and comp_k is not None and partial is not None and ((i + 1) % 2 == 0 or i == len(self.blocks) - 1):
+                comp_v = torch.cat([comp_v, partial.unsqueeze(0)], dim=0)
+                comp_k = torch.cat([comp_k, rms_norm(partial).unsqueeze(0)], dim=0)
+                partial = None
             aux_total = aux_total + aux_l
             layer_counts.append(cnt)
             layer_ks.append(mk)
 
-        h_final = rms_norm(x_streams.mean(dim=2))
+        if use_mhc:
+            assert x_streams is not None
+            h_out = x_streams.mean(dim=2)
+            if self.attnres_final is not None and comp_v is not None and comp_k is not None:
+                h_out = h_out + self.attnres_final(comp_v, comp_k, partial)
+            h_final = rms_norm(h_out)
+        else:
+            assert self.attnres_final is not None and comp_v is not None and comp_k is not None
+            h_final = rms_norm(self.attnres_final(comp_v, comp_k, partial))
         log_probs = self._three_branch_log_probs(h_final, input_ids, doc_id, w_eff)
         return log_probs, aux_total / len(self.blocks), layer_counts, layer_ks
 

@@ -83,10 +83,9 @@ def main() -> None:
 
     # 1. Full-scale parameter & strict 500k-row iso-FLOP budget check
     for name, kw in [
-        ("stack4-base",       dict()),
-        ("stack4-dynk",       dict(use_dynk=True)),
-        ("stack4-deltanet",   dict(use_deltanet=True)),
-        ("stack4-charfactor", dict(use_charfactor=True)),
+        ("stack4-base",        dict()),
+        ("stack4-attnres",     dict(use_attnres=True)),
+        ("stack4-mhc-attnres", dict(use_mhc_attnres=True)),
     ]:
         m = Stack4ForCausalLM(Stack4Config(**kw))
         tot, act = count_total_and_active_params(m)
@@ -101,10 +100,9 @@ def main() -> None:
 
     # 2. Exact leak, normalization, HF reload, & optimizer smoke test for all 4 variants
     for label, kw in [
-        ("base",       dict()),
-        ("dynk",       dict(use_dynk=True)),
-        ("deltanet",   dict(use_deltanet=True)),
-        ("charfactor", dict(use_charfactor=True)),
+        ("base",        dict()),
+        ("attnres",     dict(use_attnres=True)),
+        ("mhc-attnres", dict(use_mhc_attnres=True)),
     ]:
         cfg = Stack4Config(
             vocab_size=256,
@@ -185,10 +183,8 @@ def main() -> None:
         device = torch.device("cuda")
         print(f"[bench:cuda] Testing full-scale Stack 4 on {torch.cuda.get_device_name(0)} (torch={torch.__version__})...", flush=True)
         for vname, kw, est_tok in [
-            ("stack4-base",       dict(),                    842e6),
-            ("stack4-dynk",       dict(use_dynk=True),       835e6),
-            ("stack4-deltanet",   dict(use_deltanet=True),   787e6),
-            ("stack4-charfactor", dict(use_charfactor=True), 839e6),
+            ("stack4-attnres",     dict(use_attnres=True),     870e6),
+            ("stack4-mhc-attnres", dict(use_mhc_attnres=True), 842e6),
         ]:
             import gc
             torch._dynamo.reset()
