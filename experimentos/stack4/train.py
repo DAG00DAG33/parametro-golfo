@@ -364,11 +364,12 @@ def main() -> None:
                 for li, (blk, cnt) in enumerate(zip(model.blocks, layer_count_acc)):
                     err = cnt.mean() - cnt
                     blk.moe.expert_bias.add_(gamma * err.sign())
+                    blk.moe.expert_bias.sub_(blk.moe.expert_bias.mean())
                     blk.moe.expert_bias.clamp_(-2.5, 2.5)
                     if args.use_dynk and layer_k_acc is not None:
                         k_err = layer_k_acc[li] - float(cfg.num_experts_per_tok)
-                        # Smooth proportional nudge keeping empirical mean_k locked tightly to 3.00!
-                        blk.moe.dynk_tau.add_(0.002 * k_err).clamp_(0.001, 0.35)
+                        # Tight proportional controller keeping empirical mean_k locked to 3.00!
+                        blk.moe.dynk_tau.add_(0.004 * k_err).clamp_(-0.5, 1.5)
 
         if layer_k_acc is not None:
             step_mean_k = sum(layer_k_acc) / len(layer_k_acc)
